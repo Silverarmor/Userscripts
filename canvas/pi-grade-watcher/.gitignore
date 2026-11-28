@@ -8,3 +8,5 @@ browser_state.json
 __pycache__/
 snooze.json
 held.json
+student_cookies.json
+student_cookies.tmp

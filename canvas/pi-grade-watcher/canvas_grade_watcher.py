@@ -10,6 +10,8 @@ and pushes an urgent alert to your phone when a watched assignment:
   * has its score posted / released             (submission score or posted_at appears)
   * gets feedback                               (planner has_feedback -> true)
   * moves the course Total                      (enrollments grades.current_score)
+and, with STUDENT_WATCH set, when a course in Student Services Online (Academic Data >
+Course History) gets a grade or changes status.
 
 Alerts go to Pushover. Score released / feedback / total changed use emergency
 priority (repeats until you tap Acknowledge). "Marked but still hidden" is high.
@@ -36,12 +38,14 @@ Config is read from env vars, or from the file given by --config
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -231,6 +235,110 @@ class Canvas:
         return out
 
 
+# ---------------------------------------------------------------- student services online
+
+# Academic Data > Course History. A plain GET returns the whole table, server-rendered.
+STUDENT_ACAD_PATH = "/psc/ps/EMPLOYEE/SA/c/SSR_STUDENT_ACAD_REC_FL.SSR_ACAD_REC_FL.GBL"
+STUDENT_GRID_MARK = "CRSE_HIST2$0_row_"
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+class _CourseHistoryParser(HTMLParser):
+    """Rows of the Course History grid: <tr id="CRSE_HIST2$0_row_N"> with one <td> per
+    column. Each cell is named by the first PeopleSoft field id inside it
+    (win0divCRSE_TERM3$0 -> CRSE_TERM3), so a column reorder can't mix fields up."""
+    FIELDS = {"DERIVED_SSS_HST_SSS_SUBJ_CATLG": "code",
+              "DERIVED_SSS_HST_SSR_CLASSNAME_LONG": "name",
+              "CRSE_TERM3": "term",
+              "DERIVED_SSS_HST_CRSE_GRADE_OFF": "grade",
+              "DERIVED_SSS_HST_UNT_TAKEN": "points",
+              "DERIVED_SSS_HST_SSR_STATUS_LONG": "status"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows, self.row, self.cell = [], None, None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "tr" and (a.get("id") or "").startswith(STUDENT_GRID_MARK):
+            self.row, self.cell = {}, None
+            self.rows.append(self.row)
+        elif self.row is None:
+            return
+        elif tag == "td":
+            self.cell = {"key": None, "text": []}
+        elif self.cell is not None and self.cell["key"] is None and a.get("id"):
+            fid = re.sub(r"^win0div", "", a["id"])
+            self.cell["key"] = re.sub(r"\$.*$", "", fid)
+
+    def handle_endtag(self, tag):
+        if self.row is None:
+            return
+        if tag in ("td", "tr") and self.cell is not None:
+            field = self.FIELDS.get(self.cell["key"])
+            if field:
+                self.row[field] = " ".join(" ".join(self.cell["text"]).split())
+            self.cell = None
+        if tag in ("tr", "table"):
+            self.row = None
+
+    def handle_data(self, data):
+        if self.cell is not None and data.strip():
+            self.cell["text"].append(data)
+
+
+def parse_course_history(html: str):
+    p = _CourseHistoryParser()
+    p.feed(html)
+    return [r for r in p.rows if r.get("code")]
+
+
+def course_key(code: str) -> str:
+    """'civil  705a' -> 'CIVIL 705A'"""
+    return " ".join(code.upper().split())
+
+
+class StudentServices:
+    def __init__(self, base_url: str, cookies: CookieStore):
+        self.base = base_url.rstrip("/")
+        self.cookies = cookies
+
+    def course_history(self):
+        req = urllib.request.Request(self.base + STUDENT_ACAD_PATH, headers={
+            "Accept": "text/html", "User-Agent": _BROWSER_UA, "Cookie": self.cookies.header()})
+        try:
+            r = _opener.open(req, timeout=45)
+        except urllib.error.HTTPError as e:
+            self.cookies.update_from(e.headers)
+            if e.code in (301, 302, 303, 307, 308, 401, 403):
+                raise AuthError(f"HTTP {e.code} from Student Services — session expired?") from e
+            raise
+        with r:
+            self.cookies.update_from(r.headers)
+            html = r.read().decode("utf-8", "replace")
+        rows = parse_course_history(html)
+        if not rows:
+            # signed-out / timed-out page, or the "currently unavailable" page
+            raise AuthError("Student Services returned no Course History table — session expired?")
+        return rows
+
+
+def student_diff(prev: dict, now: dict):
+    """[(message, priority)] for one watched course (prev/now: {grade, status, term})."""
+    out = []
+    if now.get("grade") and now["grade"] != prev.get("grade"):
+        was = f" (was {prev['grade']})" if prev.get("grade") else ""
+        out.append((f"grade {now['grade']}{was}, status {now.get('status') or '-'}", EMERGENCY))
+    elif now.get("status") != prev.get("status"):
+        out.append((f"status {prev.get('status') or '-'} → {now.get('status') or '-'}", EMERGENCY))
+    elif prev.get("grade") and not now.get("grade"):
+        out.append((f"grade {prev['grade']} removed", HIGH))
+    if now.get("term") != prev.get("term"):
+        out.append((f"term {prev.get('term')} → {now.get('term')}", NORMAL))
+    return out
+
+
 # ---------------------------------------------------------------- notifier (Pushover)
 
 EMERGENCY, HIGH, NORMAL = 2, 1, 0
@@ -413,8 +521,10 @@ _INPUTS_JS = """() => [...document.querySelectorAll('input,button,select')]
              (e.placeholder || e.innerText || '').trim().slice(0, 25)].filter(Boolean).join(':'))"""
 
 
-def browser_login(base: str, store: CookieStore, interactive: bool = False) -> str:
-    """Log in to Canvas in a real Chromium and copy its session into `store`.
+def browser_login(base: str, store: CookieStore, interactive: bool = False, site: str = "canvas") -> str:
+    """Log in to Canvas (site="canvas") or Student Services Online (site="student") in a
+    real Chromium and copy its session into `store`. Both use the same UoA login server,
+    so after one has logged in the other is usually silent.
 
     Order of attempts (headless):
       1. Saved browser profile (browser_state.json): if the UoA login server still
@@ -443,7 +553,7 @@ def browser_login(base: str, store: CookieStore, interactive: bool = False) -> s
                       f"Chrome/{browser.version} Safari/537.36")
                 ctx_args.update(user_agent=ua, viewport={"width": 1280, "height": 800})
             ctx = browser.new_context(**ctx_args)
-            if store.cookies:  # newest Canvas cookies (they rotate while polling)
+            if site == "canvas" and store.cookies:  # newest Canvas cookies (they rotate while polling)
                 ctx.add_cookies([{"name": k, "value": v, "domain": host, "path": "/",
                                   "secure": True, "httpOnly": True} for k, v in store.cookies.items()])
             page = ctx.new_page()
@@ -456,6 +566,8 @@ def browser_login(base: str, store: CookieStore, interactive: bool = False) -> s
             deadline = time.time() + wait_s
             debug = interactive or cfg("BROWSER_DEBUG") == "1"
             last_seen = None
+            label = "Canvas" if site == "canvas" else "Student Services"
+            renavs, last_nav = 0, time.time()
             while time.time() < deadline:
                 url = urllib.parse.urlparse(page.url)
                 if debug:
@@ -466,7 +578,29 @@ def browser_login(base: str, store: CookieStore, interactive: bool = False) -> s
                     if sig != last_seen:
                         log(f"browser: at {sig[0]}{sig[1]}  inputs={sig[2]}")
                         last_seen = sig
-                if url.hostname == host and not url.path.startswith("/login"):
+                if site == "student" and url.hostname == host:
+                    r = ctx.request.get(base + STUDENT_ACAD_PATH, max_redirects=0)
+                    if r.status == 200 and STUDENT_GRID_MARK in r.text():
+                        ctx.storage_state(path=str(state_path))
+                        try:
+                            os.chmod(state_path, 0o600)
+                        except OSError:
+                            pass
+                        # exactly the cookies the browser sends to the Academic Records page
+                        store.replace_dict({c["name"]: c["value"] for c in ctx.cookies(base + STUDENT_ACAD_PATH)})
+                        log("browser: logged in to Student Services Online")
+                        return "Student Services Online"
+                    if time.time() - last_nav > 8:
+                        # Known UoA bug: right after sign-in the site often says it is
+                        # "currently unavailable" until you open the root URL again.
+                        renavs += 1
+                        if renavs > 6:
+                            raise BrowserLoginError(
+                                f"Student Services still not available after sign-in (at {page.url.split('?')[0]})")
+                        log("browser: Student Services not ready yet, opening the root URL again")
+                        page.goto(base + "/", wait_until="domcontentloaded", timeout=60000)
+                        last_nav = time.time()
+                elif site == "canvas" and url.hostname == host and not url.path.startswith("/login"):
                     r = ctx.request.get(base + "/api/v1/users/self",
                                         headers={"Accept": "application/json"})
                     if r.ok:
@@ -523,10 +657,11 @@ def browser_login(base: str, store: CookieStore, interactive: bool = False) -> s
                             token_sent_at = time.time()
                     elif (submitted_at and not mfa_alerted and not on_login_form
                           and token_box.count() == 0 and url.hostname != host
-                          and time.time() - submitted_at > 15):
-                        # Some other MFA step (e.g. a push to approve): tell the user
-                        notify("Canvas watcher: approve UoA sign-in",
-                               f"The watcher is logging back in to Canvas and UoA is waiting on "
+                          and time.time() - submitted_at > 45):
+                        # Some other MFA step (e.g. a push to approve): tell the user.
+                        # Not sooner: on a Pi the SAML redirects back alone can take ~20 s.
+                        notify("Grade watcher: approve UoA sign-in",
+                               f"The watcher is logging back in to {label} and UoA is waiting on "
                                f"MFA. Approve it within {wait_s // 60} min.", priority=HIGH)
                         mfa_alerted = True
                 page.wait_for_timeout(1000)
@@ -647,18 +782,26 @@ class Watcher:
                                         seed=cfg("CANVAS_COOKIE"))
         self.browser = (not token and cfg("BROWSER_RELOGIN", "1") == "1" and playwright_available())
         self.relogin_every = int(cfg("RELOGIN_MIN_INTERVAL", "600"))
-        self.last_relogin = 0.0
         self.creds_rejected = False
-        self.relogin_errors = 0
-        if not token and not self.cookie_store.cookies and not self.browser:
+        # per site: last browser re-login, hiccups in a row, "logged out" alert already sent
+        self.auth = {s: {"last": 0.0, "errors": 0, "alerted": False} for s in ("canvas", "student")}
+        self.watches = parse_watches(cfg("WATCH", ""))
+        self.student_watch = [course_key(c) for c in (cfg("STUDENT_WATCH", "") or "").split(",") if c.strip()]
+        if self.watches and not token and not self.cookie_store.cookies and not self.browser:
             sys.exit("No auth: run --set-cookie or --browser-login (or set CANVAS_TOKEN). See README.")
         self.canvas = Canvas(base, token, None if token else self.cookie_store)
         self.base = base.rstrip("/")
-        self.watches = parse_watches(cfg("WATCH", ""))
+        self.student_base = cfg("STUDENT_URL", "https://www.student.auckland.ac.nz").rstrip("/")
+        self.student_store = CookieStore(Path(cfg("STUDENT_COOKIE_FILE", str(HERE / "student_cookies.json"))))
+        if self.student_watch and not self.student_store.cookies and not self.browser:
+            sys.exit("STUDENT_WATCH is set but there's no Student Services session: run --relogin, "
+                     "--browser-login or --set-student-cookie. See README.")
+        self.student = StudentServices(self.student_base, self.student_store)
+        self.student_every = int(cfg("STUDENT_POLL_SECONDS", "300"))
+        self.student_last = 0.0
         self.state_path = Path(cfg("STATE_FILE", str(HERE / "state.json")))
         self.state = self._load()
         self.post_release_s = int(cfg("POST_RELEASE_MINUTES", "60")) * 60
-        self.auth_alerted = False
 
     def _load(self):
         try:
@@ -692,10 +835,106 @@ class Watcher:
                 pass
         return c.get("name") or f"Course {course}"
 
-    def poll_once(self):
-        if not self.watches:
-            log("WATCH is empty — nothing to do. Use --list <course_id> to find IDs.")
+    def poll_once(self, force_student=False):
+        if not self.watches and not self.student_watch:
+            log("WATCH and STUDENT_WATCH are empty — nothing to do. Use --list <course_id> to find IDs.")
             return
+        # each site's own errors (network blips, 5xx, ...) never stop the other from polling
+        if self.watches:
+            try:
+                self.poll_canvas()
+            except Exception as e:
+                log("Canvas poll error:", repr(e))
+        if self.student_watch and not self.student_done() and (
+                force_student or time.time() - self.student_last >= self.student_every):
+            self.student_last = time.time()
+            try:
+                self.poll_student()
+            except Exception as e:
+                log("Student Services poll error:", repr(e))
+
+    def student_done(self):
+        """Every watched Student Services course has a grade."""
+        seen = self.state.get("_student", {}).get("courses", {})
+        return bool(self.student_watch) and all(seen.get(c, {}).get("grade") for c in self.student_watch)
+
+    def poll_student(self):
+        if self.student_store.reload_if_changed():
+            log("student_cookies.json changed on disk — using the new session")
+        st = self.state.setdefault("_student", {})
+        prev_all = st.get("courses")
+        events = []
+        try:
+            try:
+                rows = self.student.course_history()
+                now_all = {}
+                for r in rows:
+                    k = course_key(r["code"])
+                    if k in self.student_watch:
+                        # a repeated course appears once per attempt: the newest term is listed first
+                        now_all.setdefault(k, {f: r.get(f, "") for f in ("name", "term", "grade", "status")})
+                for k in self.student_watch:
+                    now = now_all.get(k)
+                    log(f"Student Services {k}: " + (f"grade={now['grade'] or '-'} status={now['status']} "
+                                                     f"term={now['term']}" if now else "not listed"))
+                    if prev_all is None:
+                        continue
+                    prev = prev_all.get(k)
+                    if prev and not now:
+                        events.append((HIGH, f"{k}: no longer in Student Services course history"))
+                    elif now and not prev:
+                        events.append((HIGH if not now["grade"] else EMERGENCY,
+                                       f"{k}: now in course history — grade {now['grade'] or '-'}, "
+                                       f"status {now['status'] or '-'}"))
+                    elif now:
+                        for msg, pr in student_diff(prev, now):
+                            events.append((pr, f"{k} (Student Services): {msg}"))
+                if prev_all is None:
+                    log("  Student Services baseline stored")
+                st["courses"] = now_all
+                st["checkedAt"] = iso(datetime.now(timezone.utc))
+                self.auth["student"].update(alerted=False)
+            finally:
+                for pr, line in sorted(events, key=lambda e: -e[0]):
+                    notify(line, line, priority=pr, click_url=self.student_base + STUDENT_ACAD_PATH)
+                self._save()
+        except AuthError as e:
+            log(str(e))
+            self._handle_auth("student", "Student Services session expired.")
+
+    def _handle_auth(self, site, reason):
+        """Re-login in the headless browser (rate limited), alert only when it needs you."""
+        a = self.auth[site]
+        base, store, label, fix = (
+            (self.base, self.cookie_store, "Canvas", "--browser-login or --set-cookie") if site == "canvas" else
+            (self.student_base, self.student_store, "Student Services", "--browser-login or --set-student-cookie"))
+        if self.browser and time.time() - a["last"] >= self.relogin_every:
+            a["last"] = time.time()
+            if self.creds_rejected:  # never hammer the login server with a bad password
+                os.environ.pop("UOA_PASSWORD", None)
+            try:
+                browser_login(base, store, site=site)
+                a.update(alerted=False, errors=0)
+                return  # next poll uses the fresh session
+            except BrowserLoginError as be:  # needs you: bad password, no TOTP secret, ...
+                log(f"{label} browser re-login failed:", be)
+                if "rejected the username/password" in str(be):
+                    self.creds_rejected = True
+                reason = f"Automatic re-login needs you: {be}."
+            except Exception as be:  # network/browser hiccup: retry quietly, alert if it persists
+                a["errors"] += 1
+                log(f"{label} browser re-login error ({a['errors']} in a row):", repr(be))
+                if a["errors"] < 3:
+                    return
+                reason = f"Automatic re-login keeps failing: {be}."
+        elif self.browser:
+            return  # waiting out RELOGIN_MIN_INTERVAL before the next browser attempt
+        if not a["alerted"]:
+            notify(f"Grade watcher: logged out of {label}",
+                   f"{reason} Run {fix} for the Pi. Keeps retrying meanwhile.", priority=HIGH)
+            a["alerted"] = True
+
+    def poll_canvas(self):
         if self.cookie_store.reload_if_changed():
             log("cookies.json changed on disk — using the new session")
         events = []  # (priority, line, course): one alert each, sent at the end of the poll
@@ -742,7 +981,7 @@ class Watcher:
                                        f"{self._course_name(course)}: course total {c['total']}% → {total}%",
                                        course))
                     c["total"] = total
-                self.auth_alerted = False
+                self.auth["canvas"].update(alerted=False)
             finally:
                 # Send whatever was found even if a later request failed, then save, so a
                 # change is never recorded as "seen" without having been alerted.
@@ -753,48 +992,28 @@ class Watcher:
                 self._save()
         except AuthError as e:
             log(str(e))
-            reason = "Canvas session expired."
-            if self.browser and time.time() - self.last_relogin >= self.relogin_every:
-                self.last_relogin = time.time()
-                if self.creds_rejected:  # never hammer the login server with a bad password
-                    os.environ.pop("UOA_PASSWORD", None)
-                try:
-                    browser_login(self.base, self.cookie_store)
-                    self.auth_alerted = False
-                    self.relogin_errors = 0
-                    return  # next poll uses the fresh session
-                except BrowserLoginError as be:  # needs you: bad password, no TOTP secret, ...
-                    log("browser re-login failed:", be)
-                    if "rejected the username/password" in str(be):
-                        self.creds_rejected = True
-                    reason = f"Automatic re-login needs you: {be}."
-                except Exception as be:  # network/browser hiccup: retry quietly, alert if it persists
-                    self.relogin_errors += 1
-                    log(f"browser re-login error ({self.relogin_errors} in a row):", repr(be))
-                    if self.relogin_errors < 3:
-                        return
-                    reason = f"Automatic re-login keeps failing: {be}."
-            elif self.browser:
-                return  # waiting out RELOGIN_MIN_INTERVAL before the next browser attempt
-            if not self.auth_alerted:
-                notify("Canvas grade watcher: logged out",
-                       f"{reason} Run --browser-login or --set-cookie for the Pi. "
-                       "Keeps retrying meanwhile.", priority=HIGH)
-                self.auth_alerted = True
+            self._handle_auth("canvas", "Canvas session expired.")
+
+    def all_done(self):
+        canvas_done = all(self.state.get(f"{c}:{a}", {}).get("done") for c, a in self.watches)
+        student_done = not self.student_watch or self.student_done()
+        return canvas_done and student_done and bool(self.watches or self.student_watch)
 
     def run(self, interval):
-        log(f"Polling {len(self.watches)} assignment(s) every {interval}s")
+        log(f"Polling {len(self.watches)} assignment(s) every {interval}s"
+            + (f", Student Services ({', '.join(self.student_watch)}) every {self.student_every}s"
+               if self.student_watch else ""))
         while True:
             try:
                 self.poll_once()
-            except Exception as e:  # network blips, Canvas 5xx, etc.
+            except Exception as e:  # anything poll_once's own per-site handling missed
                 log("poll error:", repr(e))
             try:
                 flush_held()  # snooze / quiet hours just ended -> one recap of what was silenced
             except Exception as e:
                 log("recap error:", repr(e))
-            if self.watches and all(self.state.get(f"{c}:{a}", {}).get("done") for c, a in self.watches):
-                log("All watched assignments released. Exiting.")
+            if self.all_done():
+                log("Everything watched has been released. Exiting.")
                 return
             time.sleep(interval)
 
@@ -810,6 +1029,8 @@ def main():
     ap.add_argument("--status", action="store_true", help="print stored state")
     ap.add_argument("--set-cookie", action="store_true",
                     help="paste a browser Cookie header on stdin to (re)authenticate")
+    ap.add_argument("--set-student-cookie", action="store_true",
+                    help="paste a Student Services Online Cookie header on stdin")
     ap.add_argument("--browser-login", action="store_true",
                     help="log in through a visible browser window (needs a display)")
     ap.add_argument("--relogin", action="store_true",
@@ -838,13 +1059,36 @@ def main():
     if args.browser_login or args.relogin:
         if not playwright_available():
             sys.exit("Playwright is not installed (see README: pip install playwright)")
-        store = CookieStore(Path(cfg("COOKIE_FILE", str(HERE / "cookies.json"))))
-        base = cfg("CANVAS_URL", "https://canvas.auckland.ac.nz").rstrip("/")
-        try:
-            name = browser_login(base, store, interactive=args.browser_login)
-        except BrowserLoginError as e:
-            sys.exit(f"Login failed: {e}")
-        print(f"OK — logged in as {name}. Saved cookies.json + browser_state.json.", file=sys.stderr)
+        # Canvas when WATCH is set (or nothing is), Student Services when STUDENT_WATCH is set.
+        # The second login reuses the UoA sign-in from the first, so it's usually silent.
+        sites = [s for s, on in (("canvas", cfg("WATCH") or not cfg("STUDENT_WATCH")),
+                                 ("student", cfg("STUDENT_WATCH"))) if on]
+        for site in sites:
+            if site == "canvas":
+                store = CookieStore(Path(cfg("COOKIE_FILE", str(HERE / "cookies.json"))))
+                base = cfg("CANVAS_URL", "https://canvas.auckland.ac.nz").rstrip("/")
+            else:
+                store = CookieStore(Path(cfg("STUDENT_COOKIE_FILE", str(HERE / "student_cookies.json"))))
+                base = cfg("STUDENT_URL", "https://www.student.auckland.ac.nz").rstrip("/")
+            try:
+                name = browser_login(base, store, interactive=args.browser_login, site=site)
+            except BrowserLoginError as e:
+                sys.exit(f"{site} login failed: {e}")
+            print(f"OK — {site}: logged in as {name}. Saved {store.path.name} + browser_state.json.",
+                  file=sys.stderr)
+        return
+
+    if args.set_student_cookie:
+        print("Paste the Cookie header from a www.student.auckland.ac.nz request to /psc/ps/... "
+              "(DevTools > Network), then Enter:", file=sys.stderr)
+        header = sys.stdin.readline().strip()
+        if header.lower().startswith("cookie:"):
+            header = header[7:].strip()
+        store = CookieStore(Path(cfg("STUDENT_COOKIE_FILE", str(HERE / "student_cookies.json"))))
+        store.replace(header)
+        rows = StudentServices(cfg("STUDENT_URL", "https://www.student.auckland.ac.nz"), store).course_history()
+        print(f"OK — Student Services: {len(rows)} courses in your history. Saved {len(store.cookies)} cookies.",
+              file=sys.stderr)
         return
 
     if args.set_cookie:
@@ -877,7 +1121,7 @@ def main():
               file=sys.stderr)
         return
     if args.once:
-        w.poll_once()
+        w.poll_once(force_student=True)
         return
     w.run(int(cfg("POLL_SECONDS", "15")))
 
