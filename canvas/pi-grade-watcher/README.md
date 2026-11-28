@@ -13,6 +13,7 @@ in a headless Chromium.
 | Marked but still hidden | `/api/v1/planner/items` → `submissions.graded` | high |
 | Login needs you (see [Login](#login)) | auto re-login couldn't finish | high |
 | Submission state change on its own | `.../submissions/self` → `workflow_state` | normal |
+| Student Services: grade appears / status changes | Course History page (see [below](#student-services-online)) | **emergency** |
 
 Each change is its own alert (score released and feedback added are separate, as are two
 assignments released at once). The course total is checked once per course, so it gives one
@@ -153,6 +154,27 @@ keep `watcher.env` at `chmod 600` and on the Pi only.
   `.venv/bin/python canvas_grade_watcher.py --set-cookie` and paste it. That only renews the
   Canvas session, so later automatic re-logins need the password + TOTP option.
 
+## Student Services Online
+
+Set `STUDENT_WATCH=CIVIL 705A,CIVIL 705B` to also watch those courses in
+[Student Services Online](https://www.student.auckland.ac.nz/) → **Academic Data** →
+Course History. You get an emergency alert when a course's grade appears or changes, or its
+status changes (e.g. *In Progress* → *Taken*), and a high one if a watched course appears in
+or drops out of the list. It's checked every `STUDENT_POLL_SECONDS` (default 300 = 5 min), and stops
+once every watched course has a grade.
+
+No browser is needed to poll: the Course History page
+(`/psc/ps/EMPLOYEE/SA/c/SSR_STUDENT_ACAD_REC_FL.SSR_ACAD_REC_FL.GBL`) is plain server-rendered
+HTML, read with one request using the session in `student_cookies.json` (git-ignored, mode 600).
+When that session ends (the site redirects to the UoA login), the watcher logs back in with the
+same headless browser and UoA single sign-on as Canvas, so it's usually silent right after a
+Canvas login. It works around the known bug where the site says it's *currently unavailable*
+right after sign-in by opening the root URL again.
+
+First login: `--relogin` / `--browser-login` log in to Student Services too whenever
+`STUDENT_WATCH` is set. Or, without a browser, copy the `cookie:` request header of a
+`www.student.auckland.ac.nz/psc/ps/...` request in DevTools and run `--set-student-cookie`.
+
 ## Run as a service
 
 Edit `User=` and the paths in `canvas-grade-watcher.service` if your username isn't `pi`:
@@ -191,6 +213,7 @@ pm2 logs canvas-grade-watcher
 | `--relogin` | headless browser login now, the same as the automatic one |
 | `--browser-login` | log in by hand in a visible browser window |
 | `--set-cookie` | paste a browser Cookie header |
+| `--set-student-cookie` | paste a Student Services Online Cookie header |
 | `--list COURSE_ID` | list assignments as `course:assignment` pairs for `WATCH` |
 | `--test` | emergency test alert |
 | `--once` | single poll |
