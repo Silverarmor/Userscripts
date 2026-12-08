@@ -981,6 +981,25 @@ class Watcher:
                                        f"{self._course_name(course)}: course total {c['total']}% → {total}%",
                                        course))
                     c["total"] = total
+
+                # A hidden Grades page is missing from the course's tab list; tell me when
+                # the course turns it on (normal priority: it's a heads-up, not a grade).
+                for course in dict.fromkeys(cid for cid, _ in self.watches):
+                    try:
+                        tabs = self.canvas.get(f"/api/v1/courses/{course}/tabs")
+                    except AuthError:
+                        raise
+                    except Exception as e:
+                        log(f"  course {course}: couldn't read tabs ({e})")
+                        continue
+                    shown = any(t.get("id") == "grades" and not t.get("hidden") for t in tabs)
+                    c = courses.setdefault(str(course), {})
+                    if c.get("gradesTab") is False and shown:
+                        events.append((NORMAL, f"{self._course_name(course)}: Grades page is now visible",
+                                       course))
+                    if c.get("gradesTab") != shown:
+                        log(f"  course {course}: Grades tab {'visible' if shown else 'hidden'}")
+                    c["gradesTab"] = shown
                 self.auth["canvas"].update(alerted=False)
             finally:
                 # Send whatever was found even if a later request failed, then save, so a

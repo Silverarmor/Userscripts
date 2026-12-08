@@ -13,6 +13,7 @@ in a headless Chromium.
 | Marked but still hidden | `/api/v1/planner/items` → `submissions.graded` | high |
 | Login needs you (see [Login](#login)) | auto re-login couldn't finish | high |
 | Submission state change on its own | `.../submissions/self` → `workflow_state` | normal |
+| Course's hidden Grades page turned on | `/api/v1/courses/:id/tabs` gains `grades` | normal |
 | Student Services: grade appears / status changes | Course History page (see [below](#student-services-online)) | **emergency** |
 
 Each change is its own alert (score released and feedback added are separate, as are two
