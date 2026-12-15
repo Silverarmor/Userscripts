@@ -721,12 +721,26 @@ def snapshot(canvas: Canvas, course: int, aid: int, meta: dict):
 
     # 2. own submission: score/grade only appear once posted
     try:
-        sub = canvas.get(f"/api/v1/courses/{course}/assignments/{aid}/submissions/self")
+        sub = canvas.get(f"/api/v1/courses/{course}/assignments/{aid}/submissions/self",
+                         {"include[]": ["submission_comments", "rubric_assessment"]})
         s["workflowState"] = sub.get("workflow_state")
         s["gradedAt"] = sub.get("graded_at")
         s["postedAt"] = sub.get("posted_at")
         s["score"] = sub.get("score")
         s["grade"] = sub.get("grade")
+        # Comments and rubric comments come back with the submission, so feedback is
+        # seen directly instead of waiting for the planner's has_feedback flag.
+        comments = sub.get("submission_comments") or []
+        s["comments"] = len(comments)
+        if comments:
+            last = comments[-1]
+            files = len(last.get("attachments") or [])
+            s["lastComment"] = (f"{last.get('author_name') or 'Someone'}: "
+                                f"{(last.get('comment') or '').strip()[:200]}"
+                                + (f" (+{files} file{'s' * (files > 1)})" if files else ""))
+        rubric = sub.get("rubric_assessment") or {}
+        s["rubricComments"] = sum(1 for r in rubric.values()
+                                  if isinstance(r, dict) and (r.get("comments") or "").strip())
     except AuthError:
         raise
     except Exception as e:
@@ -768,6 +782,15 @@ def diff(prev: dict, now: dict, pts):
         out.append((f"Submission state {prev['workflowState']} → {now['workflowState']}", NORMAL))
     if now.get("hasFeedback") and not prev.get("hasFeedback"):
         out.append(("Feedback added", EMERGENCY))
+    # counts missing from prev (state from before this was tracked) are a baseline, not news
+    if prev.get("comments") is not None and (now.get("comments") or 0) > prev["comments"]:
+        n = now["comments"] - prev["comments"]
+        out.append((f"{n} new comment{'s' * (n > 1)} — {now.get('lastComment', '')}", EMERGENCY))
+    if prev.get("rubricComments") is not None and (now.get("rubricComments") or 0) > prev["rubricComments"]:
+        out.append((f"Rubric comments added ({now['rubricComments']} criteria)", EMERGENCY))
+    if any("comment" in m for m, _ in out):
+        # the planner's has_feedback flag is the same news, with less detail
+        out = [(m, p) for m, p in out if m != "Feedback added"]
     if any(m.startswith(("Score released", "Grade posted")) for m, _ in out):
         # "marked (hidden)" and "submitted → graded" are implied by the release itself
         out = [(m, p) for m, p in out if not m.startswith(("Marked in Canvas", "Submission state"))]
@@ -952,7 +975,8 @@ class Watcher:
                     now = {**(prev or {}), **snapshot(self.canvas, course, aid, meta)}
                     log(f"{meta['name']}: graded={now.get('graded')} state={now.get('workflowState')} "
                         f"score={now.get('score')} posted={now.get('postedAt')} "
-                        f"feedback={now.get('hasFeedback')} total={now.get('total')}")
+                        f"feedback={now.get('hasFeedback')} comments={now.get('comments')} "
+                        f"rubricComments={now.get('rubricComments')} total={now.get('total')}")
                     if prev is None:
                         log("  baseline stored")
                         if now.get("graded"):

@@ -9,6 +9,7 @@ in a headless Chromium.
 |---|---|---|
 | Score released / grade posted | `.../submissions/self` → `score` / `posted_at` | **emergency** |
 | Feedback added | planner `has_feedback` | **emergency** |
+| New comment / rubric comments | `.../submissions/self?include[]=submission_comments,rubric_assessment` | **emergency** |
 | Course total moves | `/enrollments?user_id=self` → `current_score` | **emergency** |
 | Marked but still hidden | `/api/v1/planner/items` → `submissions.graded` | high |
 | Login needs you (see [Login](#login)) | auto re-login couldn't finish | high |
